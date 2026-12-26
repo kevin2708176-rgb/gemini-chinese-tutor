@@ -23,6 +23,7 @@ import {
   translateToJapanese,
 } from './services/evaluator';
 import { toTonePinyin } from './services/pinyinHelper';
+import { toSimplifiedChinese } from './services/chineseText';
 import {
   deleteGrammarRecord,
   deleteSessionRecord,
@@ -468,7 +469,7 @@ export function App() {
   };
 
   const handleSendUserUtterance = async (rawText: string) => {
-    const text = rawText.trim();
+    const text = toSimplifiedChinese(rawText.trim());
     if (!text) return;
     setTextInput('');
 
@@ -567,12 +568,12 @@ export function App() {
       for (let i = 0; i < ev.results.length; i++) {
         transcript += ev.results[i][0].transcript;
       }
-      setInterimUserText(transcript);
+      setInterimUserText(toSimplifiedChinese(transcript));
       if (ev.results[ev.results.length - 1].isFinal) {
         setInterimUserText('');
         setIsDictating(false);
         setInputLevel(0);
-        handleSendUserUtterance(transcript);
+        handleSendUserUtterance(toSimplifiedChinese(transcript));
       }
     };
 
@@ -701,7 +702,7 @@ export function App() {
   };
 
   const handleSaveEditedMessage = async (msgId: string) => {
-    const nextText = editingText.trim();
+    const nextText = toSimplifiedChinese(editingText.trim());
     if (!nextText) {
       handleDeleteMessage(msgId);
       return;

@@ -7,6 +7,7 @@ import {
   TutorSettings,
 } from '../types';
 import { DIFFICULTY_OPTIONS, RESPONSE_LENGTH_OPTIONS, TEACHER_VOICES } from '../data/presets';
+import { toSimplifiedChinese } from './chineseText';
 
 export function buildSystemInstruction(settings: TutorSettings, topic: TopicPreset): string {
   const diff = DIFFICULTY_OPTIONS.find((d) => d.id === settings.difficulty);
@@ -58,6 +59,7 @@ export function buildSystemInstruction(settings: TutorSettings, topic: TopicPres
     `Response Length Rule: ${len?.promptRule ?? 'Keep responses 2-4 sentences.'}`,
     topicInstruction,
     feedbackInstruction,
+    'STRICT SCRIPT RULE: All Mandarin Chinese output, spoken transcripts, and example phrases MUST strictly use Mainland Simplified Chinese (简体中文) ONLY. NEVER output Traditional Chinese characters (繁体字).',
     'Bilingual Support & Full-Duplex Rule: Speak primarily in natural Mandarin Chinese (普通话). Because the learner is a Japanese native speaker, if they ask a question in Japanese or look stuck, you may seamlessly switch to brief Japanese to explain grammar/nuance and then smoothly return to Mandarin. Be receptive to interruptions (barge-in): if interrupted, stop immediately and respond to their new point.',
   ].join('\n\n');
 }
@@ -280,6 +282,7 @@ STRICT RULES:
 1. Only set hasIssue=true if there is a REAL grammar error, false friend, unnatural Japanese-influenced phrasing, or a genuinely useful native upgrade for this exact sentence.
 2. If the sentence is already natural and accurate, you MUST return {"hasIssue": false}. Never invent filler advice or repeat previous tips.
 3. ${getFeedbackLangPrompt(settings.feedbackLanguage)}
+4. All Chinese phrases in "improved" and inside "explanation" MUST use Mainland Simplified Chinese (简体中文) ONLY, never Traditional Chinese (繁体字).
 
 Return STRICT JSON:
 {"hasIssue": boolean, "improved": string, "explanation": string, "category": "grammar"|"false_friend"|"pronunciation"|"naturalness"}`;
@@ -292,15 +295,18 @@ Return STRICT JSON:
     }>(settings.apiKey, settings.evalModel, prompt, 0.15);
 
     if (parsed) {
+      const normalizedImproved = parsed.improved
+        ? toSimplifiedChinese(parsed.improved.trim())
+        : '';
       if (
         parsed.hasIssue &&
-        parsed.improved &&
-        parsed.improved.trim() !== trimmed
+        normalizedImproved &&
+        normalizedImproved !== trimmed
       ) {
         return {
           id: `corr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          original: trimmed,
-          improved: parsed.improved.trim(),
+          original: toSimplifiedChinese(trimmed),
+          improved: normalizedImproved,
           explanation: parsed.explanation?.trim() || 'より自然な中国語表現の提案です。',
           category: parsed.category || 'naturalness',
           timestamp: Date.now(),
@@ -521,7 +527,7 @@ STRICT FEEDBACK RULES:
    - Sino-Japanese false friends (手纸/勉强/大丈夫/娘/爱人)
    - Measure words & tones/retroflex hints
 3. In "topCorrections", select AT MOST 3 items (0 to 3 items total), prioritizing the most frequent errors and highest-value practical upgrades. Deduplicate strictly.
-4. Write "summary", "strengths", "improvements", "explanation", and "priorityTag" in natural Japanese (with Chinese phrases & Pinyin where useful).
+4. Write "summary", "strengths", "improvements", "explanation", and "priorityTag" in natural Japanese (with Simplified Chinese 简体中文 phrases & Pinyin where useful; NEVER use Traditional Chinese 繁体字).
 5. Score 4 dimensions (0-100): pronunciationTone (発音・声調), fluency (流暢さ), grammar (文法), naturalness (自然な表現).
 
 Return STRICT JSON with this exact schema:
@@ -567,8 +573,8 @@ Return STRICT JSON with this exact schema:
             .slice(0, 3)
             .map((c, idx) => ({
               id: `top-corr-${Date.now()}-${idx}`,
-              original: c.original.trim(),
-              improved: c.improved.trim(),
+              original: toSimplifiedChinese(c.original.trim()),
+              improved: toSimplifiedChinese(c.improved.trim()),
               explanation: c.explanation?.trim() || 'より自然でネイティブらしい表現です。',
               category: c.category || 'naturalness',
               timestamp: Date.now(),

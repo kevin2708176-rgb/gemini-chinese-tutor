@@ -1,5 +1,6 @@
 import { ConnectionState, DuplexState, TutorSettings, TopicPreset } from '../types';
 import { buildSystemInstruction } from './evaluator';
+import { toSimplifiedChinese } from './chineseText';
 
 export interface GeminiLiveCallbacks {
   onConnectionChange: (state: ConnectionState, error?: string) => void;
@@ -297,17 +298,26 @@ export class GeminiLiveClient {
 
         if (serverContent.inputTranscription?.text) {
           this.pendingUserText += serverContent.inputTranscription.text;
-          this.callbacks.onUserTranscript(this.pendingUserText.trim(), false);
+          this.callbacks.onUserTranscript(
+            toSimplifiedChinese(this.pendingUserText.trim()),
+            false
+          );
         }
 
         // Only read outputTranscription for spoken subtitles (never modelTurn.parts[].text)
         if (serverContent.outputTranscription?.text) {
           if (this.pendingUserText.trim()) {
-            this.callbacks.onUserTranscript(this.pendingUserText.trim(), true);
+            this.callbacks.onUserTranscript(
+              toSimplifiedChinese(this.pendingUserText.trim()),
+              true
+            );
             this.pendingUserText = '';
           }
           this.pendingAssistantText += serverContent.outputTranscription.text;
-          this.callbacks.onAssistantTranscript(this.pendingAssistantText.trim(), false);
+          this.callbacks.onAssistantTranscript(
+            toSimplifiedChinese(this.pendingAssistantText.trim()),
+            false
+          );
         }
 
         const parts = serverContent.modelTurn?.parts;
@@ -323,11 +333,17 @@ export class GeminiLiveClient {
 
         if (serverContent.turnComplete) {
           if (this.pendingUserText.trim()) {
-            this.callbacks.onUserTranscript(this.pendingUserText.trim(), true);
+            this.callbacks.onUserTranscript(
+              toSimplifiedChinese(this.pendingUserText.trim()),
+              true
+            );
             this.pendingUserText = '';
           }
           if (this.pendingAssistantText.trim()) {
-            this.callbacks.onAssistantTranscript(this.pendingAssistantText.trim(), true);
+            this.callbacks.onAssistantTranscript(
+              toSimplifiedChinese(this.pendingAssistantText.trim()),
+              true
+            );
             this.pendingAssistantText = '';
           }
           this.isModelSpeaking = false;

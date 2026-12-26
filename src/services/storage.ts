@@ -225,7 +225,7 @@ export function exportSessionMarkdown(session: SavedSession): string {
 const SEED_GRAMMAR_LOG: GrammarRecord[] = [
   {
     id: 'seed-gram-1',
-    original: '我最近每天都勉強中文，因为我想去中国旅游。',
+    original: '我最近每天都勉强中文，因为我想去中国旅游。',
     improved: '我最近每天都学习中文，因为我想去中国旅游。',
     explanation:
       '【日中偽友語】中国語の「勉强（miǎnqiǎng）」は「無理やり」の意味。「勉強する」は「学习（xuéxí）」を使います。',
@@ -252,7 +252,7 @@ const SEED_GRAMMAR_LOG: GrammarRecord[] = [
 const SEED_NOTES: CorrectionItem[] = [
   {
     id: 'seed-note-1',
-    original: '我最近每天都勉強中文，因为我想去中国旅游。',
+    original: '我最近每天都勉强中文，因为我想去中国旅游。',
     improved: '我最近每天都学习中文，因为我想去中国旅游。',
     explanation:
       '【日中偽友語】中国語の「勉强（miǎnqiǎng）」は「無理やり」の意味。「勉強する」は「学习（xuéxí）」が正解です。',
