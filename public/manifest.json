@@ -1,0 +1,19 @@
+{
+  "name": "HuaLive（華ライブ）· Gemini 中国語会話チューター",
+  "short_name": "HuaLive",
+  "description": "日本語母語話者のための Gemini Live フルデュプレックス中国語会話アプリ。ピンイン表示、HSK1〜6対応、日中偽友語・語順フィードバック＆自動文法ミスノート搭載。",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F8FAFC",
+  "theme_color": "#E11D48",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
