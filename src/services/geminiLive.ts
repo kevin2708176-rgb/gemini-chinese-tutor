@@ -1,4 +1,10 @@
-import { ConnectionState, DuplexState, TutorSettings, TopicPreset } from '../types';
+import {
+  ConnectionState,
+  DuplexState,
+  NoiseSuppressionMode,
+  TutorSettings,
+  TopicPreset,
+} from '../types';
 import { buildSystemInstruction } from './evaluator';
 import { toSimplifiedChinese } from './chineseText';
 
@@ -33,11 +39,11 @@ function base64ToInt16Array(base64: string): Int16Array {
   return new Int16Array(bytes.buffer);
 }
 
-function downsampleTo16k(input: Float32Array, inputSampleRate: number): Int16Array {
+function downsampleTo16k(input: Float32Array, inputSampleRate: number, gain = 1): Int16Array {
   if (inputSampleRate === 16000) {
     const out = new Int16Array(input.length);
     for (let i = 0; i < input.length; i++) {
-      const s = Math.max(-1, Math.min(1, input[i]));
+      const s = Math.max(-1, Math.min(1, input[i] * gain));
       out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
     }
     return out;
@@ -55,12 +61,17 @@ function downsampleTo16k(input: Float32Array, inputSampleRate: number): Int16Arr
       accum += input[i];
       count++;
     }
-    const sample = count > 0 ? Math.max(-1, Math.min(1, accum / count)) : 0;
+    const sample = count > 0 ? Math.max(-1, Math.min(1, (accum / count) * gain)) : 0;
     result[offsetResult] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
     offsetResult++;
     offsetBuffer = nextOffsetBuffer;
   }
   return result;
+}
+
+function createSilentPcm16Base64(sampleCount: number): string {
+  const zeros = new Int16Array(sampleCount);
+  return arrayBufferToBase64(zeros.buffer as ArrayBuffer);
 }
 
 export class GeminiLiveClient {
@@ -70,6 +81,9 @@ export class GeminiLiveClient {
   private mediaStream: MediaStream | null = null;
   private processor: ScriptProcessorNode | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private highpassNode: BiquadFilterNode | null = null;
+  private lowpassNode: BiquadFilterNode | null = null;
+  private silentGainNode: GainNode | null = null;
   private activeSources = new Set<AudioBufferSourceNode>();
   private nextPlaybackTime = 0;
   private muted = false;
@@ -78,6 +92,15 @@ export class GeminiLiveClient {
   private pendingUserText = '';
   private isModelSpeaking = false;
   private outputDecayTimer: number | null = null;
+  private speakingEndTimer: number | null = null;
+
+  // Adaptive client-side noise gate & barge-in protection
+  private noiseSuppressionMode: NoiseSuppressionMode = 'standard';
+  private noiseFloor = 0.008;
+  private gateOpenUntilMs = 0;
+  private consecutiveSpeechFrames = 0;
+  private cachedSilentBase64 = '';
+  private cachedSilentLength = 0;
 
   // Unlimited-duration session stability state
   private currentSettings: TutorSettings | null = null;
@@ -87,6 +110,7 @@ export class GeminiLiveClient {
   private reconnectAttempts = 0;
   private reconnectTimer: number | null = null;
   private healthCheckTimer: number | null = null;
+  private visibilityHandler: (() => void) | null = null;
   private wakeLock: { release: () => Promise<void> } | null = null;
   private lastInputEmitMs = 0;
   private lastOutputEmitMs = 0;
@@ -103,11 +127,46 @@ export class GeminiLiveClient {
     }
   }
 
+  public setNoiseSuppressionMode(mode: NoiseSuppressionMode) {
+    this.noiseSuppressionMode = mode;
+    if (this.currentSettings) {
+      this.currentSettings = { ...this.currentSettings, noiseSuppression: mode };
+    }
+  }
+
+  /**
+   * Synchronously unlocks the playback AudioContext inside the user's tap/click gesture
+   * (critical for iOS Safari / iPadOS / mobile Chrome so audio never stays silent).
+   */
+  private unlockPlaybackAudioSync() {
+    try {
+      if (!this.playbackCtx || this.playbackCtx.state === 'closed') {
+        this.playbackCtx = new AudioContext({ sampleRate: 24000 });
+        this.nextPlaybackTime = this.playbackCtx.currentTime;
+      }
+      if (this.playbackCtx.state === 'suspended') {
+        this.playbackCtx.resume().catch(() => {});
+      }
+      // Play a 1-sample silent buffer to firmly unlock iOS/Safari audio output
+      const buf = this.playbackCtx.createBuffer(1, 1, 24000);
+      const src = this.playbackCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(this.playbackCtx.destination);
+      src.start(0);
+    } catch {
+      // Ignore if AudioContext creation fails here; retried in ensureAudioPipeline
+    }
+  }
+
   public async connect(settings: TutorSettings, topic: TopicPreset) {
     this.disconnect();
     this.intentionalDisconnect = false;
     this.currentSettings = settings;
     this.currentTopic = topic;
+    this.noiseSuppressionMode = settings.noiseSuppression ?? 'standard';
+    this.noiseFloor = 0.008;
+    this.gateOpenUntilMs = 0;
+    this.consecutiveSpeechFrames = 0;
     this.resumptionHandle = null;
     this.reconnectAttempts = 0;
 
@@ -119,6 +178,9 @@ export class GeminiLiveClient {
       );
       return;
     }
+
+    // MUST run synchronously before any await to preserve mobile Safari user-gesture unlock!
+    this.unlockPlaybackAudioSync();
 
     this.callbacks.onConnectionChange('connecting');
 
@@ -158,17 +220,31 @@ export class GeminiLiveClient {
     }
   }
 
+  private resumeAudioContextsIfNeeded() {
+    if (this.intentionalDisconnect) return;
+    if (this.captureCtx && this.captureCtx.state === 'suspended') {
+      this.captureCtx.resume().catch(() => {});
+    }
+    if (this.playbackCtx && this.playbackCtx.state === 'suspended') {
+      this.playbackCtx.resume().catch(() => {});
+    }
+  }
+
   private startHealthCheck() {
     if (this.healthCheckTimer) window.clearInterval(this.healthCheckTimer);
     this.healthCheckTimer = window.setInterval(() => {
-      if (this.intentionalDisconnect) return;
-      if (this.captureCtx && this.captureCtx.state === 'suspended') {
-        this.captureCtx.resume().catch(() => {});
+      this.resumeAudioContextsIfNeeded();
+    }, 5000);
+
+    if (this.visibilityHandler) {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+    }
+    this.visibilityHandler = () => {
+      if (document.visibilityState === 'visible') {
+        this.resumeAudioContextsIfNeeded();
       }
-      if (this.playbackCtx && this.playbackCtx.state === 'suspended') {
-        this.playbackCtx.resume().catch(() => {});
-      }
-    }, 8000);
+    };
+    document.addEventListener('visibilitychange', this.visibilityHandler);
   }
 
   private openSocket(isReconnect: boolean) {
@@ -233,6 +309,16 @@ export class GeminiLiveClient {
           },
           inputAudioTranscription: {},
           outputAudioTranscription: {},
+          // Noise-resilient server-side VAD tuned for natural Gemini Live responsiveness
+          realtimeInputConfig: {
+            automaticActivityDetection: {
+              disabled: false,
+              startOfSpeechSensitivity: 'START_SENSITIVITY_LOW',
+              endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
+              prefixPaddingMs: 160,
+              silenceDurationMs: this.noiseSuppressionMode === 'strong' ? 450 : 550,
+            },
+          },
           // Prevent context-window saturation & lag on long sessions (arbitrary duration)
           contextWindowCompression: {
             slidingWindow: {},
@@ -292,7 +378,7 @@ export class GeminiLiveClient {
             if (!this.isModelSpeaking && !this.intentionalDisconnect) {
               this.callbacks.onDuplexStateChange('listening');
             }
-          }, 450);
+          }, 420);
           return;
         }
 
@@ -346,8 +432,11 @@ export class GeminiLiveClient {
             );
             this.pendingAssistantText = '';
           }
-          this.isModelSpeaking = false;
-          this.callbacks.onDuplexStateChange('listening');
+          // Only mark listening once all queued audio buffers finish playing
+          if (this.activeSources.size === 0) {
+            this.isModelSpeaking = false;
+            this.callbacks.onDuplexStateChange('listening');
+          }
         }
       } catch (err) {
         console.error('Gemini Live message parse error:', err);
@@ -421,15 +510,39 @@ export class GeminiLiveClient {
     if (!this.captureCtx || this.captureCtx.state === 'closed') {
       this.captureCtx = new AudioContext();
     }
+    if (this.captureCtx.state === 'suspended') {
+      await this.captureCtx.resume().catch(() => {});
+    }
     if (!this.playbackCtx || this.playbackCtx.state === 'closed') {
       this.playbackCtx = new AudioContext({ sampleRate: 24000 });
       this.nextPlaybackTime = this.playbackCtx.currentTime;
+    }
+    if (this.playbackCtx.state === 'suspended') {
+      await this.playbackCtx.resume().catch(() => {});
     }
 
     if (this.processor && this.sourceNode) return;
 
     this.sourceNode = this.captureCtx.createMediaStreamSource(this.mediaStream);
-    this.processor = this.captureCtx.createScriptProcessor(4096, 1, 1);
+
+    // 1. High-pass filter (110Hz) removes AC hum, wind, traffic rumble, and desk bumps
+    this.highpassNode = this.captureCtx.createBiquadFilter();
+    this.highpassNode.type = 'highpass';
+    this.highpassNode.frequency.value = 110;
+    this.highpassNode.Q.value = 0.7;
+
+    // 2. Low-pass filter (7500Hz) prevents aliasing when downsampling to 16kHz
+    this.lowpassNode = this.captureCtx.createBiquadFilter();
+    this.lowpassNode.type = 'lowpass';
+    this.lowpassNode.frequency.value = 7500;
+    this.lowpassNode.Q.value = 0.7;
+
+    // 3. 2048-sample buffer (~42ms at 48kHz) for snappy, low-latency Gemini Live feel
+    this.processor = this.captureCtx.createScriptProcessor(2048, 1, 1);
+
+    // Route processor output through a zero-gain node so mic audio never echoes locally
+    this.silentGainNode = this.captureCtx.createGain();
+    this.silentGainNode.gain.value = 0;
 
     this.processor.onaudioprocess = (event) => {
       if (
@@ -442,26 +555,74 @@ export class GeminiLiveClient {
       }
 
       // Backpressure guard: skip frame if socket buffer is congested
-      if (this.ws.bufferedAmount > 64 * 1024) {
+      if (this.ws.bufferedAmount > 96 * 1024) {
         return;
       }
 
       const inputData = event.inputBuffer.getChannelData(0);
-
-      // Throttle UI level updates to ~12 FPS (every 85ms)
       const nowMs = performance.now();
-      if (nowMs - this.lastInputEmitMs >= 85) {
-        this.lastInputEmitMs = nowMs;
-        let sum = 0;
-        for (let i = 0; i < inputData.length; i += 2) {
-          sum += inputData[i] * inputData[i];
+
+      // Calculate frame RMS
+      let sum = 0;
+      for (let i = 0; i < inputData.length; i += 2) {
+        sum += inputData[i] * inputData[i];
+      }
+      const rms = Math.sqrt(sum / (inputData.length / 2));
+
+      // Adaptive noise gate tuned for noisy environments & echo-safe barge-in
+      const isStrong = this.noiseSuppressionMode === 'strong';
+      const speakingThreshold = this.isModelSpeaking
+        ? isStrong
+          ? Math.max(0.052, this.noiseFloor * 3.6 + 0.03)
+          : Math.max(0.032, this.noiseFloor * 2.8 + 0.018)
+        : isStrong
+        ? Math.max(0.024, this.noiseFloor * 2.5 + 0.012)
+        : Math.max(0.012, this.noiseFloor * 1.9 + 0.006);
+
+      const requiredFrames = this.isModelSpeaking ? (isStrong ? 3 : 2) : 1;
+
+      if (rms >= speakingThreshold) {
+        this.consecutiveSpeechFrames += 1;
+        if (this.consecutiveSpeechFrames >= requiredFrames) {
+          // Keep gate open for 550ms hangover so soft endings & pauses aren't clipped
+          this.gateOpenUntilMs = nowMs + 550;
         }
-        const rms = Math.sqrt(sum / (inputData.length / 2));
-        this.callbacks.onInputLevel(Math.min(1, rms * 6.5));
+      } else {
+        this.consecutiveSpeechFrames = 0;
+        // Slowly adapt ambient noise floor when user isn't speaking (and AI isn't speaking)
+        if (!this.isModelSpeaking && nowMs > this.gateOpenUntilMs) {
+          const alpha = rms < this.noiseFloor ? 0.08 : 0.015;
+          this.noiseFloor = Math.max(
+            0.003,
+            Math.min(0.065, this.noiseFloor * (1 - alpha) + rms * alpha)
+          );
+        }
       }
 
-      const pcm16 = downsampleTo16k(inputData, this.captureCtx?.sampleRate ?? 48000);
-      const base64 = arrayBufferToBase64(pcm16.buffer as ArrayBuffer);
+      const isGateOpen = nowMs <= this.gateOpenUntilMs;
+
+      // Throttle UI level updates to ~12 FPS (every 85ms)
+      if (nowMs - this.lastInputEmitMs >= 85) {
+        this.lastInputEmitMs = nowMs;
+        this.callbacks.onInputLevel(isGateOpen ? Math.min(1, rms * 6.5) : 0);
+      }
+
+      const sampleRate = this.captureCtx?.sampleRate ?? 48000;
+      let base64: string;
+
+      if (isGateOpen) {
+        const pcm16 = downsampleTo16k(inputData, sampleRate, 1);
+        base64 = arrayBufferToBase64(pcm16.buffer as ArrayBuffer);
+      } else {
+        // Send clean digital silence when gated so Gemini's server-side VAD detects
+        // silenceDurationMs cleanly without ambient noise hanging the turn!
+        const targetSamples = Math.round(inputData.length / (sampleRate / 16000));
+        if (this.cachedSilentLength !== targetSamples || !this.cachedSilentBase64) {
+          this.cachedSilentLength = targetSamples;
+          this.cachedSilentBase64 = createSilentPcm16Base64(targetSamples);
+        }
+        base64 = this.cachedSilentBase64;
+      }
 
       this.ws.send(
         JSON.stringify({
@@ -477,8 +638,11 @@ export class GeminiLiveClient {
       );
     };
 
-    this.sourceNode.connect(this.processor);
-    this.processor.connect(this.captureCtx.destination);
+    this.sourceNode.connect(this.highpassNode);
+    this.highpassNode.connect(this.lowpassNode);
+    this.lowpassNode.connect(this.processor);
+    this.processor.connect(this.silentGainNode);
+    this.silentGainNode.connect(this.captureCtx.destination);
   }
 
   private enqueuePcmPlayback(base64Data: string) {
@@ -491,6 +655,8 @@ export class GeminiLiveClient {
     }
 
     const pcm16 = base64ToInt16Array(base64Data);
+    if (pcm16.length === 0) return;
+
     const float32 = new Float32Array(pcm16.length);
     let sum = 0;
     for (let i = 0; i < pcm16.length; i++) {
@@ -509,12 +675,20 @@ export class GeminiLiveClient {
 
     if (this.outputDecayTimer) window.clearTimeout(this.outputDecayTimer);
     this.outputDecayTimer = window.setTimeout(() => {
-      this.callbacks.onOutputLevel(0);
-    }, 320);
+      if (this.activeSources.size === 0) {
+        this.callbacks.onOutputLevel(0);
+      }
+    }, 350);
+
+    if (this.speakingEndTimer) {
+      window.clearTimeout(this.speakingEndTimer);
+      this.speakingEndTimer = null;
+    }
 
     const now = this.playbackCtx.currentTime;
-    // Prevent runaway audio queue drift over long sessions
-    if (this.nextPlaybackTime - now > 12) {
+    // Gemini streams audio 3x-5x faster than realtime, so a 30s turn legitimately queues
+    // 25s+ ahead. Only reset on truly broken runaway clocks (> 120s).
+    if (this.nextPlaybackTime - now > 120) {
       this.stopPlayback();
     }
 
@@ -525,7 +699,9 @@ export class GeminiLiveClient {
     source.buffer = audioBuffer;
     source.connect(this.playbackCtx.destination);
 
-    const startAt = Math.max(now + 0.02, this.nextPlaybackTime);
+    // Use a smooth 60ms jitter lead-in when starting a fresh utterance; stitch seamlessly afterwards
+    const leadIn = this.activeSources.size === 0 ? 0.06 : 0.015;
+    const startAt = Math.max(now + leadIn, this.nextPlaybackTime);
     source.start(startAt);
     this.nextPlaybackTime = startAt + audioBuffer.duration;
 
@@ -539,14 +715,24 @@ export class GeminiLiveClient {
       source.disconnect();
       this.activeSources.delete(source);
       if (this.activeSources.size === 0) {
-        this.isModelSpeaking = false;
-        this.callbacks.onOutputLevel(0);
-        this.callbacks.onDuplexStateChange('listening');
+        // Brief 160ms grace window so minor network jitter doesn't flicker speaking->listening
+        this.speakingEndTimer = window.setTimeout(() => {
+          this.speakingEndTimer = null;
+          if (this.activeSources.size === 0 && !this.intentionalDisconnect) {
+            this.isModelSpeaking = false;
+            this.callbacks.onOutputLevel(0);
+            this.callbacks.onDuplexStateChange('listening');
+          }
+        }, 160);
       }
     };
   }
 
   public stopPlayback() {
+    if (this.speakingEndTimer) {
+      window.clearTimeout(this.speakingEndTimer);
+      this.speakingEndTimer = null;
+    }
     for (const src of this.activeSources) {
       try {
         src.onended = null;
@@ -590,6 +776,10 @@ export class GeminiLiveClient {
       window.clearInterval(this.healthCheckTimer);
       this.healthCheckTimer = null;
     }
+    if (this.visibilityHandler) {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
     if (this.wakeLock) {
       this.wakeLock.release().catch(() => {});
       this.wakeLock = null;
@@ -603,6 +793,18 @@ export class GeminiLiveClient {
       this.processor.onaudioprocess = null;
       this.processor.disconnect();
       this.processor = null;
+    }
+    if (this.silentGainNode) {
+      this.silentGainNode.disconnect();
+      this.silentGainNode = null;
+    }
+    if (this.lowpassNode) {
+      this.lowpassNode.disconnect();
+      this.lowpassNode = null;
+    }
+    if (this.highpassNode) {
+      this.highpassNode.disconnect();
+      this.highpassNode = null;
     }
     if (this.sourceNode) {
       this.sourceNode.disconnect();

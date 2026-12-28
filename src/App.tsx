@@ -66,6 +66,7 @@ import {
   X,
   RefreshCw,
   Languages,
+  ShieldCheck,
 } from 'lucide-react';
 
 const FEEDBACK_TIMING_LABELS: Record<TutorSettings['feedbackTiming'], string> = {
@@ -220,6 +221,9 @@ export function App() {
 
   const updateSettings = (patch: Partial<TutorSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
+    if (patch.noiseSuppression) {
+      liveClientRef.current?.setNoiseSuppressionMode(patch.noiseSuppression);
+    }
   };
 
   const speakWithBrowserTTS = (
@@ -878,6 +882,24 @@ export function App() {
           >
             <Languages className="h-3.5 w-3.5" />
             <span>ピンイン {settings.showPinyin ? 'ON' : 'OFF'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              updateSettings({
+                noiseSuppression: settings.noiseSuppression === 'strong' ? 'standard' : 'strong',
+              })
+            }
+            className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-3 py-1 font-semibold transition cursor-pointer ${
+              settings.noiseSuppression === 'strong'
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+            }`}
+            title="カフェや電車内など騒がしい場所では「強力」に切り替えてください"
+          >
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+            <span>騒音対策：{settings.noiseSuppression === 'strong' ? '強力' : '標準'}</span>
           </button>
 
           <button

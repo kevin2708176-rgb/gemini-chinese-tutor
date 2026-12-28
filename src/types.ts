@@ -6,6 +6,8 @@ export type FeedbackTiming = 'immediate' | 'periodic' | 'end_of_session';
 
 export type FeedbackLanguage = 'ja' | 'bilingual' | 'zh';
 
+export type NoiseSuppressionMode = 'standard' | 'strong';
+
 export type GeminiVoiceName = 'Aoede' | 'Kore' | 'Puck' | 'Charon' | 'Zephyr' | 'Fenrir';
 
 export interface TeacherVoice {
@@ -57,6 +59,7 @@ export interface TutorSettings {
   webpageSummary: string;
   showPinyin: boolean;
   showJapaneseHint: boolean;
+  noiseSuppression: NoiseSuppressionMode;
   autoSaveFeedback: boolean;
   demoVoiceOutput: boolean;
 }

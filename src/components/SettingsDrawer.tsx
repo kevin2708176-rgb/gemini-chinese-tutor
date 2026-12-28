@@ -167,6 +167,33 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                   className="h-4 w-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
                 />
               </label>
+
+              <div className="pt-2 border-t border-slate-200/60 space-y-1.5">
+                <div className="text-xs font-semibold text-slate-800">
+                  環境ノイズ対策（ノイズゲート＆誤割込み防止）
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      { id: 'standard', label: '標準（室内向け）' },
+                      { id: 'strong', label: '強力（カフェ・外出先）' },
+                    ] as const
+                  ).map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      onClick={() => onChange({ noiseSuppression: mode.id })}
+                      className={`rounded-lg border py-1.5 text-[11px] font-medium transition cursor-pointer ${
+                        settings.noiseSuppression === mode.id
+                          ? 'border-rose-500 bg-rose-50 text-rose-700 font-semibold'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      {mode.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
           </section>
 

@@ -298,6 +298,7 @@ export const DEFAULT_SETTINGS: TutorSettings = {
   webpageSummary: '',
   showPinyin: true,
   showJapaneseHint: false,
+  noiseSuppression: 'standard',
   autoSaveFeedback: true,
   demoVoiceOutput: true,
 };
