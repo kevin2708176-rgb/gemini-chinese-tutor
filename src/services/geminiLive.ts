@@ -291,32 +291,46 @@ export class GeminiLiveClient {
         ? settings.liveModel
         : `models/${settings.liveModel}`;
 
+      const isGemini25 = settings.liveModel.includes('2.5');
+      const isStrongNoise = this.noiseSuppressionMode === 'strong';
+
+      const generationConfig: Record<string, unknown> = {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: {
+              voiceName: settings.voice,
+            },
+          },
+        },
+      };
+
+      // Disable internal dynamic thinking on Gemini 2.5 Native Audio for sub-second voice latency
+      if (isGemini25) {
+        generationConfig.thinkingConfig = {
+          thinkingBudget: 0,
+        };
+      }
+
       const setupPayload: Record<string, unknown> = {
         setup: {
           model: modelPath,
-          generationConfig: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: {
-                  voiceName: settings.voice,
-                },
-              },
-            },
-          },
+          generationConfig,
           systemInstruction: {
             parts: [{ text: systemInstruction }],
           },
           inputAudioTranscription: {},
           outputAudioTranscription: {},
-          // Noise-resilient server-side VAD tuned for natural Gemini Live responsiveness
+          // Fast, responsive Gemini Live VAD (sub-second turn detection)
           realtimeInputConfig: {
             automaticActivityDetection: {
               disabled: false,
-              startOfSpeechSensitivity: 'START_SENSITIVITY_LOW',
+              startOfSpeechSensitivity: isStrongNoise
+                ? 'START_SENSITIVITY_LOW'
+                : 'START_SENSITIVITY_HIGH',
               endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
-              prefixPaddingMs: 160,
-              silenceDurationMs: this.noiseSuppressionMode === 'strong' ? 450 : 550,
+              prefixPaddingMs: 100,
+              silenceDurationMs: isStrongNoise ? 320 : 280,
             },
           },
           // Prevent context-window saturation & lag on long sessions (arbitrary duration)
@@ -569,53 +583,65 @@ export class GeminiLiveClient {
       }
       const rms = Math.sqrt(sum / (inputData.length / 2));
 
-      // Adaptive noise gate tuned for noisy environments & echo-safe barge-in
+      // Standard mode: stream filtered audio directly to Gemini's neural VAD for instant response,
+      // only applying echo-guard while the AI is speaking so speaker bleed doesn't false-interrupt.
+      // Strong mode: also apply an adaptive noise gate with short 180ms hangover for loud cafes/trains.
       const isStrong = this.noiseSuppressionMode === 'strong';
-      const speakingThreshold = this.isModelSpeaking
-        ? isStrong
-          ? Math.max(0.052, this.noiseFloor * 3.6 + 0.03)
-          : Math.max(0.032, this.noiseFloor * 2.8 + 0.018)
-        : isStrong
-        ? Math.max(0.024, this.noiseFloor * 2.5 + 0.012)
-        : Math.max(0.012, this.noiseFloor * 1.9 + 0.006);
+      let shouldTransmitAudio = true;
 
-      const requiredFrames = this.isModelSpeaking ? (isStrong ? 3 : 2) : 1;
+      if (this.isModelSpeaking) {
+        const bargeInThreshold = isStrong
+          ? Math.max(0.045, this.noiseFloor * 3.2 + 0.025)
+          : Math.max(0.024, this.noiseFloor * 2.4 + 0.012);
+        const requiredFrames = isStrong ? 2 : 1;
 
-      if (rms >= speakingThreshold) {
-        this.consecutiveSpeechFrames += 1;
-        if (this.consecutiveSpeechFrames >= requiredFrames) {
-          // Keep gate open for 550ms hangover so soft endings & pauses aren't clipped
-          this.gateOpenUntilMs = nowMs + 550;
+        if (rms >= bargeInThreshold) {
+          this.consecutiveSpeechFrames += 1;
+          if (this.consecutiveSpeechFrames >= requiredFrames) {
+            this.gateOpenUntilMs = nowMs + 220;
+          }
+        } else {
+          this.consecutiveSpeechFrames = 0;
         }
-      } else {
-        this.consecutiveSpeechFrames = 0;
-        // Slowly adapt ambient noise floor when user isn't speaking (and AI isn't speaking)
-        if (!this.isModelSpeaking && nowMs > this.gateOpenUntilMs) {
+        shouldTransmitAudio = nowMs <= this.gateOpenUntilMs;
+      } else if (isStrong) {
+        const strongOpenThreshold = Math.max(0.016, this.noiseFloor * 2.0 + 0.008);
+        if (rms >= strongOpenThreshold) {
+          this.gateOpenUntilMs = nowMs + 180;
+        } else if (nowMs > this.gateOpenUntilMs) {
           const alpha = rms < this.noiseFloor ? 0.08 : 0.015;
           this.noiseFloor = Math.max(
             0.003,
-            Math.min(0.065, this.noiseFloor * (1 - alpha) + rms * alpha)
+            Math.min(0.055, this.noiseFloor * (1 - alpha) + rms * alpha)
           );
         }
+        shouldTransmitAudio = nowMs <= this.gateOpenUntilMs;
+      } else {
+        // Standard mode while listening: keep noise floor updated passively, NEVER gate user speech!
+        if (rms < this.noiseFloor * 1.5) {
+          const alpha = rms < this.noiseFloor ? 0.08 : 0.02;
+          this.noiseFloor = Math.max(
+            0.003,
+            Math.min(0.04, this.noiseFloor * (1 - alpha) + rms * alpha)
+          );
+        }
+        shouldTransmitAudio = true;
       }
-
-      const isGateOpen = nowMs <= this.gateOpenUntilMs;
 
       // Throttle UI level updates to ~12 FPS (every 85ms)
       if (nowMs - this.lastInputEmitMs >= 85) {
         this.lastInputEmitMs = nowMs;
-        this.callbacks.onInputLevel(isGateOpen ? Math.min(1, rms * 6.5) : 0);
+        this.callbacks.onInputLevel(shouldTransmitAudio ? Math.min(1, rms * 6.5) : 0);
       }
 
       const sampleRate = this.captureCtx?.sampleRate ?? 48000;
       let base64: string;
 
-      if (isGateOpen) {
+      if (shouldTransmitAudio) {
         const pcm16 = downsampleTo16k(inputData, sampleRate, 1);
         base64 = arrayBufferToBase64(pcm16.buffer as ArrayBuffer);
       } else {
-        // Send clean digital silence when gated so Gemini's server-side VAD detects
-        // silenceDurationMs cleanly without ambient noise hanging the turn!
+        // Send clean digital silence when echo-guarded or noise-gated
         const targetSamples = Math.round(inputData.length / (sampleRate / 16000));
         if (this.cachedSilentLength !== targetSamples || !this.cachedSilentBase64) {
           this.cachedSilentLength = targetSamples;
@@ -699,8 +725,8 @@ export class GeminiLiveClient {
     source.buffer = audioBuffer;
     source.connect(this.playbackCtx.destination);
 
-    // Use a smooth 60ms jitter lead-in when starting a fresh utterance; stitch seamlessly afterwards
-    const leadIn = this.activeSources.size === 0 ? 0.06 : 0.015;
+    // Snappy 25ms lead-in for instant first-word playback; stitch seamlessly afterwards
+    const leadIn = this.activeSources.size === 0 ? 0.025 : 0.012;
     const startAt = Math.max(now + leadIn, this.nextPlaybackTime);
     source.start(startAt);
     this.nextPlaybackTime = startAt + audioBuffer.duration;
