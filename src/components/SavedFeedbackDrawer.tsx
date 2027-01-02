@@ -81,7 +81,7 @@ export const SavedFeedbackDrawer: React.FC<SavedFeedbackDrawerProps> = ({
           <div>
             <h2 className="text-base font-bold text-slate-900">学習記録・文法ミスノート</h2>
             <p className="text-xs text-slate-500">
-              {sessions.length} 回の評価 · 平均 {avgScore || '--'} 点 · ミス記録 {grammarLog.length} 件
+              {sessions.length} 回の評価 · 平均 {sessions.length > 0 ? avgScore : '--'} 点 · ミス記録 {grammarLog.length} 件
             </p>
           </div>
           <button

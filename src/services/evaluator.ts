@@ -511,13 +511,29 @@ export async function evaluateSession(
 
   // 1. Real Gemini whole-session evaluation & Top-3 curation
   if (settings.apiKey.trim() && userMsgs.length > 0) {
-    const prompt = `You are a certified HSK / HSKK Mandarin Chinese speaking assessor coaching a Japanese native speaker.
-Analyze the ENTIRE conversation transcript below accurately and specifically.
+    const prompt = `You are a STRICT, rigorous HSK / HSKK Mandarin Chinese speaking examiner coaching a Japanese native speaker.
+Analyze the ENTIRE conversation transcript below accurately and strictly.
 Target HSK Level: ${settings.difficulty}
 Topic: ${topicTitle}
 
 Transcript:
 ${transcriptText}
+
+STRICT ZERO-START SCORING RUBRIC (0点スタート・厳格加点方式):
+- Start EVERY dimension at 0 points. The learner must EARN every single point through actual, demonstrated Mandarin Chinese speech in the transcript. NEVER give sympathy/baseline scores (such as 65-80) for minimal effort.
+- Score bands (apply strictly to each 0-100 dimension):
+  * 0–15: Zero Chinese spoken, only Japanese/English, unintelligible, or just 1-2 word greetings (e.g. "你好", "谢谢"). If the learner spoke NO Chinese at all, score 0.
+  * 16–35: Very brief/minimal Chinese (1-2 short turns or under ~20 Chinese characters total), heavy reliance on Japanese, or frequent basic word-order / false-friend errors.
+  * 36–55: Basic attempt with a few short Chinese sentences; meaning partially clear but noticeable grammar, particle, measure-word, or Japanese-translation errors.
+  * 56–70: Functional multi-turn conversation at target HSK level, mostly clear, with some recurring grammar/tone/naturalness issues.
+  * 71–84: Solid, fluent multi-turn Mandarin with accurate structure, varied vocabulary, and few errors.
+  * 85–94: Very natural, idiomatic, sustained Mandarin with accurate particles/complements and minimal flaws.
+  * 95–100: Near-native mastery across an extended, nuanced conversation (rarely awarded).
+- Hard caps:
+  * If total Chinese characters spoken by the Learner < 15, overall MUST be <= 25.
+  * If total Chinese characters spoken by the Learner < 35, overall MUST be <= 50.
+  * Deduct clearly for Sino-Japanese false friends (手纸/勉强/大丈夫/娘/爱人), SOV->SVO word-order mistakes, missing/wrong 了/过/着, or wrong measure words.
+- "overall" MUST equal the rounded average of the 4 dimensions (0-100 integer).
 
 STRICT FEEDBACK RULES:
 1. Evaluate ONLY what the Learner actually said in the transcript above. Never invent errors they did not make, and never give generic boilerplate advice.
@@ -528,7 +544,7 @@ STRICT FEEDBACK RULES:
    - Measure words & tones/retroflex hints
 3. In "topCorrections", select AT MOST 3 items (0 to 3 items total), prioritizing the most frequent errors and highest-value practical upgrades. Deduplicate strictly.
 4. Write "summary", "strengths", "improvements", "explanation", and "priorityTag" in natural Japanese (with Simplified Chinese 简体中文 phrases & Pinyin where useful; NEVER use Traditional Chinese 繁体字).
-5. Score 4 dimensions (0-100): pronunciationTone (発音・声調), fluency (流暢さ), grammar (文法), naturalness (自然な表現).
+5. Score 4 dimensions (0-100, starting from 0): pronunciationTone (発音・声調), fluency (流暢さ), grammar (文法), naturalness (自然な表現).
 
 Return STRICT JSON with this exact schema:
 {
@@ -538,7 +554,7 @@ Return STRICT JSON with this exact schema:
   "grammar": 0-100 integer,
   "naturalness": 0-100 integer,
   "estimatedHsk": "HSK1"|"HSK2"|"HSK3"|"HSK4"|"HSK5"|"HSK6",
-  "summary": "2-sentence specific Japanese summary referencing what the learner actually discussed",
+  "summary": "2-sentence honest, specific Japanese summary referencing what the learner actually discussed",
   "strengths": ["specific Japanese bullet 1", "specific Japanese bullet 2"],
   "improvements": ["specific Japanese bullet 1", "specific Japanese bullet 2"],
   "topCorrections": [
@@ -567,6 +583,26 @@ Return STRICT JSON with this exact schema:
     >(settings.apiKey, settings.evalModel, prompt, 0.25);
 
     if (parsed && typeof parsed.overall === 'number') {
+      const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(n)));
+      const allHanziCount = userMsgs.flatMap((m) => m.text.match(/[\u4e00-\u9fff]/g) || []).length;
+      const hardCap =
+        allHanziCount === 0
+          ? 0
+          : allHanziCount < 15
+          ? 25
+          : allHanziCount < 35
+          ? 50
+          : 100;
+
+      const capScore = (n: number) => Math.min(hardCap, clamp(n));
+      const pronunciationTone = capScore(parsed.pronunciationTone ?? parsed.overall);
+      const fluency = capScore(parsed.fluency ?? parsed.overall);
+      const grammar = capScore(parsed.grammar ?? parsed.overall);
+      const naturalness = capScore(parsed.naturalness ?? parsed.overall);
+      const overall = capScore(
+        Math.round((pronunciationTone + fluency + grammar + naturalness) / 4)
+      );
+
       const topCorrections: CorrectionItem[] = Array.isArray(parsed.topCorrections)
         ? parsed.topCorrections
             .filter((c) => c.original && c.improved && c.original.trim() !== c.improved.trim())
@@ -586,11 +622,11 @@ Return STRICT JSON with this exact schema:
 
       return {
         score: {
-          overall: Math.round(parsed.overall),
-          pronunciationTone: Math.round(parsed.pronunciationTone ?? parsed.overall),
-          fluency: Math.round(parsed.fluency ?? parsed.overall),
-          grammar: Math.round(parsed.grammar ?? parsed.overall),
-          naturalness: Math.round(parsed.naturalness ?? parsed.overall),
+          overall,
+          pronunciationTone,
+          fluency,
+          grammar,
+          naturalness,
           estimatedHsk: parsed.estimatedHsk || settings.difficulty,
           summary: parsed.summary || '全体的に意図がしっかり伝わり、スムーズに会話できています。',
           strengths:
@@ -638,37 +674,61 @@ Return STRICT JSON with this exact schema:
   const grammarOrFalseFriendCount = topCorrections.filter(
     (c) => c.category === 'grammar' || c.category === 'false_friend'
   ).length;
+  const otherIssueCount = topCorrections.length - grammarOrFalseFriendCount;
 
-  const pronunciationTone = Math.min(
-    95,
-    Math.max(68, Math.round(76 + Math.min(12, avgCharsPerTurn * 0.45) + userMsgs.length * 1.2))
-  );
-  const fluency = Math.min(
-    96,
-    Math.max(66, Math.round(73 + Math.min(16, avgCharsPerTurn * 0.7) + userMsgs.length * 1.4))
-  );
-  const grammar = Math.min(
-    96,
-    Math.max(64, Math.round(90 - grammarOrFalseFriendCount * 7 + Math.min(5, userMsgs.length)))
-  );
-  const naturalness = Math.min(
-    95,
-    Math.max(68, Math.round(78 + Math.min(13, uniqueHanzi.size * 0.35) - topCorrections.length * 2))
-  );
-  const overall = Math.round(
-    pronunciationTone * 0.25 + fluency * 0.25 + grammar * 0.25 + naturalness * 0.25
-  );
+  // Strict zero-start additive scoring: 0 points if no Chinese spoken, earned strictly from output
+  const clamp = (n: number, max = 100) => Math.max(0, Math.min(max, Math.round(n)));
+  const sampleFactor = Math.min(1, allHanzi.length / 45);
+
+  const pronunciationTone =
+    allHanzi.length === 0
+      ? 0
+      : clamp(
+          sampleFactor * 72 +
+            Math.min(22, uniqueHanzi.size * 0.45) -
+            topCorrections.length * 4,
+          95
+        );
+  const fluency =
+    allHanzi.length === 0
+      ? 0
+      : clamp(
+          Math.min(36, userMsgs.length * 9) +
+            Math.min(46, avgCharsPerTurn * 2.1) +
+            Math.min(14, allHanzi.length * 0.14),
+          96
+        );
+  const grammar =
+    allHanzi.length === 0
+      ? 0
+      : clamp(
+          sampleFactor * 82 +
+            Math.min(14, userMsgs.length * 2.5) -
+            grammarOrFalseFriendCount * 15 -
+            otherIssueCount * 6,
+          96
+        );
+  const naturalness =
+    allHanzi.length === 0
+      ? 0
+      : clamp(
+          sampleFactor * 58 +
+            Math.min(34, uniqueHanzi.size * 0.75) -
+            topCorrections.length * 8,
+          95
+        );
+  const overall = clamp((pronunciationTone + fluency + grammar + naturalness) / 4);
 
   const estimatedHsk: DifficultyLevel =
-    overall >= 92
+    overall >= 90
       ? 'HSK6'
-      : overall >= 86
-      ? 'HSK5'
       : overall >= 80
+      ? 'HSK5'
+      : overall >= 68
       ? 'HSK4'
-      : overall >= 73
+      : overall >= 52
       ? 'HSK3'
-      : overall >= 66
+      : overall >= 32
       ? 'HSK2'
       : 'HSK1';
 

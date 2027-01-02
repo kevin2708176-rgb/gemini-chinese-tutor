@@ -80,7 +80,7 @@ export const ScoreReportModal: React.FC<ScoreReportModalProps> = ({
             <div>
               <h2 className="text-base font-bold text-slate-900">中国語会話 4軸スコア＆ふりかえり</h2>
               <p className="text-xs text-slate-500">
-                {session.topicTitle} · 設定 {session.difficulty} · 約{Math.max(1, Math.round(session.durationSec / 60))}分
+                {session.topicTitle} · 設定 {session.difficulty} · 厳格採点（0点スタート）
               </p>
             </div>
           </div>
